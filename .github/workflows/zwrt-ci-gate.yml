@@ -1,9 +1,9 @@
 name: ZWRT Patch & Board Gate
 
 on:
-  push:
-    branches:
-      - master
+#  push:
+#    branches:
+#      - master
     paths:
       - 'feeds.conf.default'
       - 'target/linux/zte/**'
