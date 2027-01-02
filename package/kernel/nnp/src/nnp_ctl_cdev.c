@@ -14,6 +14,10 @@
 #include <linux/fs.h>
 #include <linux/if_vlan.h>
 #include <linux/io.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/jhash.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -21,12 +25,14 @@
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/poll.h>
+#include <linux/rcupdate.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/vmalloc.h>
 #include <net/net_namespace.h>
 #if IS_BUILTIN(CONFIG_NET_DSA)
 #include <net/dsa.h>
@@ -35,9 +41,9 @@
 
 #include "nnp_kmod.h"
 #include "nnp_pon_hw.h"
-#include "nnp_base_hw_abi.h"
 #include "nnp_ext_api.h"
 #include "nnp_uapi.h"
+#include "nnp_coord.h"
 #include "nnp_ext_internal.h"
 
 #define NNP_CTL_CLIENT_PLCR_BASE	1U
@@ -139,13 +145,6 @@ struct nnp_ctl_state {
 	char wan_ifnames[ZTE_NPU_WAN_MAX_PORTS][16];
 	bool wan_dl_pipe_enabled;
 	u64 wan_dl_pipe_mask;
-
-	/* TUN_OP / SDT 16 state */
-	bool tun_enabled;
-	bool tun_active;
-	bool tun_dport_armed;
-	u32 tun_dport_count;
-	u32 tun_direct_entries;
 
 	/* FTTR local mirror for debugfs & roam */
 	struct nnp_fttr_track_entry fttr_nodes[NNP_CTL_FTTR_MAX_TRACK];
@@ -1038,12 +1037,18 @@ static long nnp_ctl_qos_op(struct nnp_ctl_state *ctl, void __user *argp)
 		mutex_lock(&priv->datapath_lock);
 		if (port_ok && hw_port >= NNP_TM_UNI_HW_PORT_MIN &&
 		    hw_port <= NNP_TM_UNI_HW_PORT_MAX) {
-			if (req->queue == 0xffU)
-				hw_rc = nnp_tm_configure_port_shaper_locked(
-					priv, hw_port, req->rate_kbps);
-			else if (req->queue < 8U)
-				hw_rc = nnp_tm_configure_queue_shaper_locked(
-					priv, hw_port, req->queue, req->rate_kbps, 0U);
+			if (req->queue == 0xffU) {
+				hw_rc = nnp_tm_configure_port_shaper_cap_locked(
+					priv, hw_port, req->rate_kbps,
+					req->cap_raw);
+				if (!hw_rc)
+					priv->ssch_port_user_override[hw_port - 1U] =
+						(req->rate_kbps != 0U);
+			} else if (req->queue < 8U) {
+				hw_rc = nnp_tm_configure_queue_shaper_cap_locked(
+					priv, hw_port, req->queue,
+					req->rate_kbps, 0U, req->cap_raw);
+			}
 		}
 		mutex_unlock(&priv->datapath_lock);
 
@@ -1074,12 +1079,14 @@ static long nnp_ctl_qos_op(struct nnp_ctl_state *ctl, void __user *argp)
 		mutex_lock(&priv->datapath_lock);
 		if (port_ok && hw_port >= NNP_TM_UNI_HW_PORT_MIN &&
 		    hw_port <= NNP_TM_UNI_HW_PORT_MAX) {
-			if (req->queue == 0xffU)
-				(void)nnp_tm_configure_port_shaper_locked(
-					priv, hw_port, 0U);
-			else if (req->queue < 8U)
-				(void)nnp_tm_configure_queue_shaper_locked(
-					priv, hw_port, req->queue, 0U, 0U);
+			if (req->queue == 0xffU) {
+				priv->ssch_port_user_override[hw_port - 1U] = false;
+				(void)nnp_tm_configure_port_shaper_cap_locked(
+					priv, hw_port, 0U, 0U);
+			} else if (req->queue < 8U) {
+				(void)nnp_tm_configure_queue_shaper_cap_locked(
+					priv, hw_port, req->queue, 0U, 0U, 0U);
+			}
 		}
 		mutex_unlock(&priv->datapath_lock);
 		break;
@@ -1223,6 +1230,15 @@ static long nnp_ctl_qos_op(struct nnp_ctl_state *ctl, void __user *argp)
 		break;
 	}
 	mutex_unlock(&g_nnp_ctl_lock);
+
+	if (!ret) {
+		struct nnp_coord_inval_ev ev;
+
+		memset(&ev, 0, sizeof(ev));
+		ev.kind = NNP_COORD_INVAL_POLICY_QOS;
+		ev.flags = NNP_COORD_INVAL_F_RESYNC_FT;
+		nnp_coord_inval_async(vpriv, &ev);
+	}
 
 	kfree(req);
 	return ret;
@@ -1697,136 +1713,7 @@ out_free:
 	return ret;
 }
 
-/* =========================================================================
- * IOCTL 0x0a: TUN_OP (`SDT 16` `tun_dport`)
- * ========================================================================= */
-static int nnp_ctl_apply_tun_cmd(struct nnp_ctl_state *ctl, char *cmd_buf)
-{
-	struct nnp_kmod_priv *vpriv = ctl->vpriv;
-	struct nnp_priv *priv = &vpriv->base;
-	char *p = cmd_buf, *line;
-	int ret = 0;
-
-	while ((line = strsep(&p, "\n;")) != NULL) {
-		char *s = skip_spaces(line);
-		bool is_udp = false, allow = true, hw_applied = false;
-		unsigned int port = 0U;
-
-		if (!*s)
-			continue;
-
-		if (!strncmp(s, "enable", 6) || !strcmp(s, "on") || !strcmp(s, "1")) {
-			ctl->tun_enabled = true;
-			ctl->tun_active = true;
-		} else if (!strncmp(s, "disable", 7) || !strcmp(s, "off") ||
-			   !strcmp(s, "0")) {
-			ctl->tun_enabled = false;
-			ctl->tun_active = false;
-			mutex_lock(&priv->datapath_lock);
-			if (vpriv->v2_drv && vpriv->v2_drv->fw_loaded)
-				(void)nnp_drv_tun_dport_clear_all(vpriv->v2_drv);
-			mutex_unlock(&priv->datapath_lock);
-			ctl->tun_dport_count = 0U;
-		} else if (!strncmp(s, "clear", 5)) {
-			mutex_lock(&priv->datapath_lock);
-			if (vpriv->v2_drv && vpriv->v2_drv->fw_loaded)
-				ret = nnp_drv_tun_dport_clear_all(vpriv->v2_drv);
-			mutex_unlock(&priv->datapath_lock);
-			if (!ret)
-				ctl->tun_dport_count = 0U;
-		} else if (!strncmp(s, "add ", 4) || !strncmp(s, "del ", 4) ||
-			   !strncmp(s, "bypass ", 7)) {
-			char *arg;
-
-			if (!strncmp(s, "del ", 4)) {
-				allow = false;
-				arg = skip_spaces(s + 4);
-			} else if (!strncmp(s, "add ", 4)) {
-				allow = true;
-				arg = skip_spaces(s + 4);
-			} else {
-				allow = true;
-				arg = skip_spaces(s + 7);
-			}
-
-			if (!strncmp(arg, "udp ", 4)) {
-				is_udp = true;
-				arg = skip_spaces(arg + 4);
-			} else if (!strncmp(arg, "tcp ", 4)) {
-				is_udp = false;
-				arg = skip_spaces(arg + 4);
-			}
-			if (kstrtouint(arg, 0, &port) || port == 0U || port > 65535U)
-				return -EINVAL;
-
-			mutex_lock(&priv->datapath_lock);
-			if (vpriv->v2_drv && vpriv->v2_drv->fw_loaded) {
-				ret = nnp_drv_tun_dport_set_port(
-					vpriv->v2_drv, is_udp, (u16)port,
-					allow, &hw_applied);
-			} else {
-				ret = -ENODEV;
-			}
-			mutex_unlock(&priv->datapath_lock);
-			if (ret)
-				return ret;
-
-			if (allow) {
-				ctl->tun_enabled = true;
-				ctl->tun_active = true;
-				ctl->tun_dport_count++;
-			} else if (ctl->tun_dport_count > 0U) {
-				ctl->tun_dport_count--;
-			}
-		}
-	}
-	return ret;
-}
-
-static long nnp_ctl_tun_op(struct nnp_ctl_state *ctl, void __user *argp)
-{
-	struct nnp_kmod_priv *vpriv = ctl->vpriv;
-	struct zte_npu_tun_op_req *req;
-	long ret = 0;
-
-	req = kzalloc(sizeof(*req), GFP_KERNEL);
-	if (!req)
-		return -ENOMEM;
-
-	if (copy_from_user(req, argp, sizeof(*req))) {
-		kfree(req);
-		return -EFAULT;
-	}
-
-	mutex_lock(&g_nnp_ctl_lock);
-	if (req->op == ZTE_NPU_TUN_OP_SET_CMD) {
-		u32 clen = min_t(u32, req->cmd_len, ZTE_NPU_TUN_CMD_MAX - 1U);
-
-		req->cmd[clen] = '\0';
-		ret = nnp_ctl_apply_tun_cmd(ctl, req->cmd);
-	} else if (req->op != ZTE_NPU_TUN_OP_GET) {
-		ret = -EINVAL;
-	}
-
-	if (!ret) {
-		req->version = NNP_UAPI_VERSION;
-		req->enabled = ctl->tun_enabled ? 1U : 0U;
-		req->active = ctl->tun_active ? 1U : 0U;
-		req->ppu_armed = (vpriv->v2_drv && vpriv->v2_drv->fw_loaded &&
-				  vpriv->v2_drv->tun_dport_slices_configured > 0U) ?
-				 1U : 0U;
-		req->dev_count = (u8)min_t(u32, ctl->tun_dport_count, 255U);
-		req->rx_bypass_hits = vpriv->v2_drv ?
-			vpriv->v2_drv->tun_dport_slices_configured : 0ULL;
-		req->rx_xmit_packets = nnp_rx_sum_fakeip(vpriv);
-	}
-	mutex_unlock(&g_nnp_ctl_lock);
-
-	if (!ret && copy_to_user(argp, req, sizeof(*req)))
-		ret = -EFAULT;
-	kfree(req);
-	return ret;
-}
+/* IOCTL 0x0a (`TUN_OP`) & 0x0e (`TUN_CFG_V2`) are owned by `nnp_coord_tun.c` */
 
 /* =========================================================================
  * IOCTL 0x0b: MESH_ROAM (FTTR / FDB / ZCAM Eviction)
@@ -1836,7 +1723,6 @@ static long nnp_ctl_mesh_roam(struct nnp_ctl_state *ctl, void __user *argp)
 	struct nnp_kmod_priv *vpriv = ctl->vpriv;
 	struct nnp_priv *priv = &vpriv->base;
 	struct zte_npu_mesh_roam_req req;
-	struct nnp_l2_fdb_spec fdb_spec;
 	bool flush_all;
 	u16 wcid_hint12;
 	u32 flushed_fdb = 0U, flushed_flows = 0U, i;
@@ -1851,24 +1737,17 @@ static long nnp_ctl_mesh_roam(struct nnp_ctl_state *ctl, void __user *argp)
 	wcid_hint12 = flush_all ? 0U :
 		      nnp_wifi_lookup_wcid_by_mac(vpriv, req.sta_mac);
 
-	memset(&fdb_spec, 0, sizeof(fdb_spec));
-	ether_addr_copy(fdb_spec.dmac, req.sta_mac);
-	fdb_spec.vid12 = req.vid & 0x0fffU;
-
 	mutex_lock(&priv->datapath_lock);
-	if (!flush_all)
-		nnp_l2_fdb_evict_mac_locked(vpriv, req.sta_mac,
-					    req.vid & 0x0fffU);
+	if (!flush_all) {
+		if (nnp_l2_fdb_evict_mac_locked(vpriv, req.sta_mac,
+						req.vid & 0x0fffU))
+			flushed_fdb++;
+		if (nnp_fttr_fdb_invalidate_mac_locked(vpriv, req.sta_mac,
+						       req.vid & 0x0fffU,
+						       req.vid == 0U))
+			flushed_fdb++;
+	}
 	if (vpriv->v2_drv && vpriv->v2_drv->fw_loaded) {
-		struct nnp_driver *drv = vpriv->v2_drv;
-
-		if (!flush_all) {
-			if (nnp_drv_fttr_node_del(drv, req.sta_mac,
-						  req.vid & 0x0fffU) == 0)
-				flushed_fdb++;
-			if (nnp_drv_l2_fdb_del(drv, &fdb_spec) == 0)
-				flushed_fdb++;
-		}
 		flushed_flows = nnp_flow_offload_evict_roam_locked(
 			vpriv, req.sta_mac, wcid_hint12, flush_all);
 	}
@@ -2092,184 +1971,6 @@ static __poll_t nnp_ctl_poll(struct file *file, struct poll_table_struct *wait)
 	return nf_flow_audit_poll_check(&init_net, file, wait, seen);
 }
 
-static int nnp_ctl_tun_apply_bitmap_locked(struct nnp_ctl_state *ctl,
-					   const u32 *bm, u32 words)
-{
-	struct nnp_driver *drv = ctl->vpriv ? ctl->vpriv->v2_drv : NULL;
-	u32 active_bits = 0U;
-	int rc;
-
-	if (!drv || !drv->fw_loaded || !bm || words < 4096U)
-		return -EINVAL;
-	rc = nnp_drv_tun_dport_apply_bitmap(drv, bm, &active_bits);
-	if (rc)
-		return rc;
-	ctl->tun_dport_count = active_bits;
-	ctl->tun_dport_armed = (active_bits > 0U);
-	return 0;
-}
-
-static_assert(sizeof(struct zte_npu_direct_ip_item) == 20U,
-	      "zte_npu_direct_ip_item ABI size mismatch");
-static_assert(offsetof(struct zte_npu_direct_ip_item, addr) == 4U,
-	      "zte_npu_direct_ip_item.addr ABI offset mismatch");
-static_assert(sizeof(struct zte_npu_tun_v2_req) == 216U,
-	      "zte_npu_tun_v2_req ABI size mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, fakeip4_net) == 48U,
-	      "zte_npu_tun_v2_req.fakeip4_net ABI offset mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, fakeip6_hi) == 56U,
-	      "zte_npu_tun_v2_req.fakeip6_hi ABI offset mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, bypass_v4_ptr) == 96U,
-	      "zte_npu_tun_v2_req.bypass_v4_ptr ABI offset mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, port_bitmap_ptr) == 136U,
-	      "zte_npu_tun_v2_req.port_bitmap_ptr ABI offset mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, direct_batch_ptr) == 144U,
-	      "zte_npu_tun_v2_req.direct_batch_ptr ABI offset mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, status_flags) == 152U,
-	      "zte_npu_tun_v2_req.status_flags ABI offset mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, rx_fakeip_hits) == 160U,
-	      "zte_npu_tun_v2_req.rx_fakeip_hits ABI offset mismatch");
-static_assert(offsetof(struct zte_npu_tun_v2_req, tx_dl_sqm_punts) == 208U,
-	      "zte_npu_tun_v2_req.tx_dl_sqm_punts ABI offset mismatch");
-static_assert((u32)_IOWR('N', 0x0e, struct zte_npu_tun_v2_req) == 0xc0d84e0eU,
-	      "legacy 'N' TUN_CFG_V2 ioctl number mismatch");
-static_assert((u32)NNP_IOC_TUN_CFG_V2 == 0xc0d8560eU,
-	      "NNP_IOC_TUN_CFG_V2 ioctl number mismatch");
-
-static int nnp_ctl_tun_cfg_v2(struct nnp_ctl_state *ctl, void __user *argp)
-{
-	struct zte_npu_tun_v2_req *req;
-	struct nnp_kmod_priv *vpriv = ctl->vpriv;
-	int ret = 0;
-
-	if (!vpriv || !vpriv->v2_drv)
-		return -ENODEV;
-	req = kmalloc(sizeof(*req), GFP_KERNEL);
-	if (!req)
-		return -ENOMEM;
-	if (copy_from_user(req, argp, sizeof(*req))) {
-		kfree(req);
-		return -EFAULT;
-	}
-
-	switch (req->op) {
-	case ZTE_NPU_TUN_V2_OP_APPLY_FULL:
-	case ZTE_NPU_TUN_V2_OP_UPDATE_PORTS: {
-		u32 *bm = NULL;
-		bool en = (req->flags & ZTE_NPU_TUN_V2_F_ENABLED) != 0U ||
-			  req->op == ZTE_NPU_TUN_V2_OP_UPDATE_PORTS;
-
-		if (req->port_bitmap_ptr &&
-		    req->port_bitmap_bytes >= ZTE_NPU_TUN_V2_PORT_BYTES) {
-			bm = kvzalloc(ZTE_NPU_TUN_V2_PORT_BYTES, GFP_KERNEL);
-			if (!bm) {
-				kfree(req);
-				return -ENOMEM;
-			}
-			if (copy_from_user(bm,
-					   u64_to_user_ptr(req->port_bitmap_ptr),
-					   ZTE_NPU_TUN_V2_PORT_BYTES)) {
-				kvfree(bm);
-				kfree(req);
-				return -EFAULT;
-			}
-		}
-		mutex_lock(&g_nnp_ctl_lock);
-		mutex_lock(&vpriv->base.datapath_lock);
-		ctl->tun_enabled = en;
-		ctl->tun_active = en && vpriv->v2_drv->fw_loaded;
-		if (bm) {
-			ret = nnp_ctl_tun_apply_bitmap_locked(ctl, bm, 4096U);
-		} else if (!en && vpriv->v2_drv->fw_loaded) {
-			(void)nnp_drv_tun_dport_clear_all(vpriv->v2_drv);
-			ctl->tun_dport_count = 0U;
-			ctl->tun_dport_armed = false;
-		}
-		mutex_unlock(&vpriv->base.datapath_lock);
-		mutex_unlock(&g_nnp_ctl_lock);
-		kvfree(bm);
-		break;
-	}
-	case ZTE_NPU_TUN_V2_OP_DIRECT_BATCH: {
-		struct zte_npu_direct_ip_item *items = NULL;
-		u32 cnt = min_t(u32, req->direct_batch_count, 512U);
-		u32 idx;
-
-		if (cnt > 0U) {
-			if (!req->direct_batch_ptr) {
-				kfree(req);
-				return -EINVAL;
-			}
-			items = kvmalloc_array(cnt, sizeof(*items), GFP_KERNEL);
-			if (!items) {
-				kfree(req);
-				return -ENOMEM;
-			}
-			if (copy_from_user(items,
-					   u64_to_user_ptr(req->direct_batch_ptr),
-					   (size_t)cnt * sizeof(*items))) {
-				kvfree(items);
-				kfree(req);
-				return -EFAULT;
-			}
-		}
-		mutex_lock(&g_nnp_ctl_lock);
-		for (idx = 0U; idx < cnt; ++idx) {
-			if (items[idx].is_del) {
-				if (ctl->tun_direct_entries > 0U)
-					ctl->tun_direct_entries--;
-			} else {
-				ctl->tun_direct_entries++;
-			}
-		}
-		mutex_unlock(&g_nnp_ctl_lock);
-		kvfree(items);
-		break;
-	}
-	case ZTE_NPU_TUN_V2_OP_DIRECT_FLUSH:
-		mutex_lock(&g_nnp_ctl_lock);
-		ctl->tun_direct_entries = 0U;
-		mutex_unlock(&g_nnp_ctl_lock);
-		break;
-	case ZTE_NPU_TUN_V2_OP_DISABLE:
-		mutex_lock(&g_nnp_ctl_lock);
-		mutex_lock(&vpriv->base.datapath_lock);
-		if (vpriv->v2_drv->fw_loaded)
-			(void)nnp_drv_tun_dport_clear_all(vpriv->v2_drv);
-		ctl->tun_enabled = false;
-		ctl->tun_active = false;
-		ctl->tun_dport_armed = false;
-		ctl->tun_dport_count = 0U;
-		ctl->tun_direct_entries = 0U;
-		mutex_unlock(&vpriv->base.datapath_lock);
-		mutex_unlock(&g_nnp_ctl_lock);
-		break;
-	case ZTE_NPU_TUN_V2_OP_GET_STATS:
-		break;
-	default:
-		kfree(req);
-		return -EINVAL;
-	}
-
-	mutex_lock(&g_nnp_ctl_lock);
-	req->status_flags = 0U;
-	if (ctl->tun_active)
-		req->status_flags |= ZTE_NPU_TUN_V2_S_ACTIVE |
-				     ZTE_NPU_TUN_V2_S_PPU_TUN_ARMED;
-	if (ctl->tun_dport_armed)
-		req->status_flags |= ZTE_NPU_TUN_V2_S_PPU_DPORT_ARMED;
-	if (vpriv->base.is_zx279132)
-		req->status_flags |= ZTE_NPU_TUN_V2_S_IS_ZX279132;
-	req->direct_ht_entries = ctl->tun_direct_entries;
-	req->rx_fakeip_hits = nnp_rx_sum_fakeip(vpriv);
-	mutex_unlock(&g_nnp_ctl_lock);
-
-	if (copy_to_user(argp, req, sizeof(*req)))
-		ret = -EFAULT;
-	kfree(req);
-	return ret;
-}
-
 static long nnp_ctl_unlocked_ioctl(struct file *file, unsigned int cmd,
 				   unsigned long arg)
 {
@@ -2311,9 +2012,9 @@ static long nnp_ctl_unlocked_ioctl(struct file *file, unsigned int cmd,
 	case NNP_IOC_SQM_MAC_SNAP:
 		return nnp_ctl_sqm_mac_snap(argp);
 	case NNP_IOC_TUN_OP:
-		return nnp_ctl_tun_op(ctl, argp);
+		return nnp_coord_tun_op_ioctl(ctl->vpriv, argp);
 	case NNP_IOC_TUN_CFG_V2:
-		return nnp_ctl_tun_cfg_v2(ctl, argp);
+		return nnp_coord_tun_cfg_v2_ioctl(ctl->vpriv, argp);
 	case NNP_IOC_MESH_ROAM:
 		return nnp_ctl_mesh_roam(ctl, argp);
 	case NNP_IOC_AUDIT_OP:
@@ -2328,6 +2029,8 @@ static long nnp_ctl_unlocked_ioctl(struct file *file, unsigned int cmd,
 		return nnp_xlate_offload_flow_op_ioctl(ctl->vpriv, argp);
 	case NNP_IOC_XLATE_STATS:
 		return nnp_xlate_offload_stats_ioctl(ctl->vpriv, argp);
+	case NNP_IOC_PIPELINE_QUERY:
+		return nnp_coord_pipeline_query_ioctl(ctl->vpriv, argp);
 	default:
 		return -ENOTTY;
 	}
@@ -2359,6 +2062,30 @@ static int nnp_dbg_ext_hooks_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(nnp_dbg_ext_hooks);
 
+static void nnp_dbg_q0_show(struct seq_file *m, struct nnp_priv *priv)
+{
+	struct nnp_q0_stats stats;
+	unsigned long flags;
+	u64 omci, oam;
+	u16 pending, done;
+
+	/* Use only the last reclaim sample. Reading this file must not poll IDM. */
+	spin_lock_irqsave(&priv->q0_tx_lock, flags);
+	stats = priv->q0_stats;
+	omci = priv->tx_q0_omci_frames;
+	oam = priv->tx_q0_oam_frames;
+	pending = priv->q0_tx_pending;
+	done = priv->q0_tx_done_hw;
+	spin_unlock_irqrestore(&priv->q0_tx_lock, flags);
+
+	seq_printf(m, "q0_epoch=%llu q0_submitted=%llu q0_omci=%llu q0_oam=%llu "
+		   "q0_pending=%u q0_full=%llu q0_done16=%u q0_done_wraps=%llu "
+		   "q0_done_delta=%llu q0_reclaimed=%llu q0_excess_events=%llu q0_excess=%llu\n",
+		   stats.epoch, omci + oam, omci, oam, pending, stats.full, done,
+		   stats.done_wraps, stats.done_delta, stats.reclaimed,
+		   stats.excess_events, stats.excess);
+}
+
 static int nnp_dbg_pon_status_show(struct seq_file *m, void *v)
 {
 	struct nnp_kmod_priv *vpriv = m->private;
@@ -2379,6 +2106,7 @@ static int nnp_dbg_pon_status_show(struct seq_file *m, void *v)
 		   pon->omci_tx_mode, pon->active_tx_path);
 	seq_printf(m, "sn=%s loid=%s loid_status=%u eqd=%u\n",
 		   pon->sn_str, pon->loid_str, pon->loid_auth_status, pon->hw_eqd);
+	nnp_dbg_q0_show(m, &vpriv->base);
 	seq_printf(m, "ploam_rx=%u ploam_tx=%u omci_rx=%u omci_tx=%u irq=%llu\n",
 		   pon->ploam_rx_cnt, pon->ploam_tx_cnt,
 		   pon->omci_rx_cnt, pon->omci_tx_cnt, pon->irq_cnt);
@@ -2418,25 +2146,97 @@ static int nnp_dbg_l2br_show(struct seq_file *m, void *v)
 	if (vpriv->v2_drv) {
 		unsigned int i, shown = 0U;
 
-		seq_printf(m, "l2_fdb_installed=%u fdb_lru_evictions=%u fttr_nodes=%u br_ifidx=%d\n",
+		seq_printf(m, "l2_fdb_installed=%u fdb_lru_evictions=%u fttr_nodes=%u br_ifidx=%d sink_vid=%u pon_l2b=%u pon_l2b_inval_gen=%llu\n",
 			   vpriv->v2_drv->l2_fdb_installed,
 			   vpriv->v2_drv->fdb_lru_evictions,
 			   vpriv->v2_drv->fttr_nodes_installed,
-			   READ_ONCE(vpriv->l2_br_ifindex));
-		for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow) && shown < 16U;
+			   READ_ONCE(vpriv->l2_br_ifindex),
+			   READ_ONCE(vpriv->l2_subif_sink_vid12),
+			   READ_ONCE(vpriv->pon_l2b_enabled) ? 1U : 0U,
+			   (unsigned long long)nnp_coord_get_pon_l2b_inval_gen(vpriv));
+		for (i = 0U; i < NNP_MAX_L2_BRIDGES; ++i) {
+			char br_name[IFNAMSIZ];
+			struct net_device *br_dev;
+
+			if (!vpriv->l2_bridges[i].active)
+				continue;
+			rcu_read_lock();
+			br_dev = dev_get_by_index_rcu(&init_net,
+						      vpriv->l2_bridges[i].br_ifindex);
+			strscpy(br_name, br_dev ? br_dev->name : "?",
+				sizeof(br_name));
+			rcu_read_unlock();
+			seq_printf(m, "  br[%u] ifidx=%d name=%s untagged_vid=%u primary=%u subif=%u pon_br=%u pon_vid=%u mcast_vid=%u strict_untag=%u ports=%u\n",
+				   i, vpriv->l2_bridges[i].br_ifindex, br_name,
+				   vpriv->l2_bridges[i].untagged_vid12,
+				   vpriv->l2_bridges[i].is_primary ? 1U : 0U,
+				   vpriv->l2_bridges[i].subif_only ? 1U : 0U,
+				   vpriv->l2_bridges[i].is_pon_br ? 1U : 0U,
+				   vpriv->l2_bridges[i].pon_vid12,
+				   vpriv->l2_bridges[i].pon_mcast_vid12,
+				   vpriv->l2_bridges[i].lan_strict_untagged ? 1U : 0U,
+				   vpriv->l2_bridges[i].port_count);
+		}
+		for (i = 0U; i < NNP_L2B_H_MAX_VLANS; ++i) {
+			if (!vpriv->l2b_h_vlans[i].active)
+				continue;
+			seq_printf(m, "  l2b_h[%u] br=%d br_vid=%u pon_vid=%u key_vid=%u rx_only=%u untag=0x%llx tag=0x%llx sole_hp=%u\n",
+				   i, vpriv->l2b_h_vlans[i].br_ifindex,
+				   vpriv->l2b_h_vlans[i].br_vid,
+				   vpriv->l2b_h_vlans[i].pon_vid,
+				   vpriv->l2b_h_vlans[i].lan_key_vid,
+				   vpriv->l2b_h_vlans[i].rx_only ? 1U : 0U,
+				   (unsigned long long)vpriv->l2b_h_vlans[i].untagged_lan_hp_mask,
+				   (unsigned long long)vpriv->l2b_h_vlans[i].tagged_lan_hp_mask,
+				   vpriv->l2b_h_vlans[i].sole_lan_ifindex > 0 ?
+					vpriv->l2b_h_vlans[i].sole_lan_hp : 0U);
+		}
+		for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow) && shown < 32U;
 		     ++i) {
 			if (!vpriv->l2_fdb_shadow[i].active)
 				continue;
-			seq_printf(m, "  fdb[%u] mac=%pM vid=%u port=%u ifidx=%d stat=%u pkts=%llu ext=%u\n",
+			seq_printf(m, "  fdb[%u] mac=%pM vid=%u raw_vid=%u br=%d port=%u ifidx=%d pon_up=%u vop=%u tci=0x%04x gem=0x%04x qid9=%u stat=%u pkts=%llu ext=%u llid0=%u\n",
 				   i, vpriv->l2_fdb_shadow[i].dmac,
 				   vpriv->l2_fdb_shadow[i].vid12,
+				   vpriv->l2_fdb_shadow[i].br_raw_vid,
+				   vpriv->l2_fdb_shadow[i].br_ifindex,
 				   vpriv->l2_fdb_shadow[i].hw_port,
 				   vpriv->l2_fdb_shadow[i].ifindex,
+				   vpriv->l2_fdb_shadow[i].pon_uplink ? 1U : 0U,
+				   vpriv->l2_fdb_shadow[i].vlan_op,
+				   vpriv->l2_fdb_shadow[i].egress_tci16,
+				   vpriv->l2_fdb_shadow[i].pon_gem_id16,
+				   vpriv->l2_fdb_shadow[i].pon_qid9,
 				   vpriv->l2_fdb_shadow[i].has_stat ?
 					vpriv->l2_fdb_shadow[i].stat_id : 0U,
 				   (unsigned long long)vpriv->l2_fdb_shadow[i].last_pkts,
-				   vpriv->l2_fdb_shadow[i].ext_learned ? 1U : 0U);
+				   vpriv->l2_fdb_shadow[i].ext_learned ? 1U : 0U,
+				   vpriv->l2_fdb_shadow[i].pon_llid0 ? 1U : 0U);
 			shown++;
+		}
+		for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+			if (!vpriv->mdb_shadow[i].active)
+				continue;
+			seq_printf(m, "  mdb[%u] mac=%pM vid=%u br=%d pmask=0x%llx pon_mc=%u vop=%u tci=0x%04x\n",
+				   i, vpriv->mdb_shadow[i].addr,
+				   vpriv->mdb_shadow[i].vid12,
+				   vpriv->mdb_shadow[i].br_ifindex,
+				   (unsigned long long)vpriv->mdb_shadow[i].port_mask,
+				   vpriv->mdb_shadow[i].pon_mcast ? 1U : 0U,
+				   vpriv->mdb_shadow[i].vlan_op,
+				   vpriv->mdb_shadow[i].egress_tci16);
+		}
+		for (i = 0U; i < NNP_L2B_H_MCAST_MAX; ++i) {
+			if (!vpriv->l2b_h_mcast[i].active)
+				continue;
+			seq_printf(m, "  l2b_h_mc[%u] mac=%pM pon_vid=%u br_vid=%u br=%d dst=%u vop=%u tci=0x%04x\n",
+				   i, vpriv->l2b_h_mcast[i].dmac,
+				   vpriv->l2b_h_mcast[i].pon_vid,
+				   vpriv->l2b_h_mcast[i].br_vid,
+				   vpriv->l2b_h_mcast[i].br_ifindex,
+				   vpriv->l2b_h_mcast[i].dst_hw_port,
+				   vpriv->l2b_h_mcast[i].vlan_op,
+				   vpriv->l2b_h_mcast[i].egress_tci16);
 		}
 	} else {
 		seq_puts(m, "l2br: v2_drv uninitialized\n");
@@ -2631,8 +2431,9 @@ static int nnp_dbg_tm_show(struct seq_file *m, void *v)
 			   zx279133_nppt_rate_get());
 	}
 	for (p = 0U; p < NNP_TM_UNI_HW_PORT_MAX; ++p) {
-		seq_printf(m, "  uni_port[%u]: port_rate_kbps=%u sp_mask=0x%02x\n",
+		seq_printf(m, "  uni_port[%u]: port_rate_kbps=%u cap_raw=%u sp_mask=0x%02x\n",
 			   p, priv->ssch_port_rate_kbps[p],
+			   priv->ssch_port_cap_raw[p],
 			   priv->ssch_port_sp_mask[p]);
 	}
 	return 0;
@@ -2743,6 +2544,69 @@ static int nnp_dbg_usb_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(nnp_dbg_usb);
 
+static int nnp_dbg_pipeline_show(struct seq_file *m, void *v)
+{
+	struct nnp_kmod_priv *vpriv = m->private;
+
+	nnp_coord_pipeline_debugfs_show(m, vpriv);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(nnp_dbg_pipeline);
+
+static int nnp_dbg_admit_chain_show(struct seq_file *m, void *v)
+{
+	struct nnp_kmod_priv *vpriv = m->private;
+
+	nnp_coord_admit_debugfs_show(m, vpriv);
+	return 0;
+}
+
+static int nnp_dbg_admit_chain_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, nnp_dbg_admit_chain_show, inode->i_private);
+}
+
+static ssize_t nnp_dbg_admit_chain_write(struct file *file,
+					 const char __user *buf, size_t count,
+					 loff_t *ppos)
+{
+	struct seq_file *sf = file->private_data;
+	struct nnp_kmod_priv *vpriv = sf ? sf->private : NULL;
+	char kbuf[32];
+	size_t n;
+	u8 mode;
+
+	if (!vpriv || count == 0U)
+		return -EINVAL;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	n = min(count, sizeof(kbuf) - 1U);
+	if (copy_from_user(kbuf, buf, n))
+		return -EFAULT;
+	kbuf[n] = '\0';
+	if (sysfs_streq(kbuf, "0") || sysfs_streq(kbuf, "off"))
+		mode = NNP_COORD_TUN_GUARD_OFF;
+	else if (sysfs_streq(kbuf, "1") || sysfs_streq(kbuf, "dry-run"))
+		mode = NNP_COORD_TUN_GUARD_DRY_RUN;
+	else if (sysfs_streq(kbuf, "2") || sysfs_streq(kbuf, "enforce"))
+		mode = NNP_COORD_TUN_GUARD_ENFORCE;
+	else
+		return -EINVAL;
+
+	if (nnp_coord_set_tun_guard_mode(vpriv, mode) != 0)
+		return -ENODEV;
+	return (ssize_t)count;
+}
+
+static const struct file_operations nnp_dbg_admit_chain_fops = {
+	.owner   = THIS_MODULE,
+	.open    = nnp_dbg_admit_chain_open,
+	.read    = seq_read,
+	.write   = nnp_dbg_admit_chain_write,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
+
 void nnp_ctl_cdev_register_debugfs(struct nnp_kmod_priv *vpriv,
 				   struct dentry *dbg_dir)
 {
@@ -2751,6 +2615,10 @@ void nnp_ctl_cdev_register_debugfs(struct nnp_kmod_priv *vpriv,
 
 	debugfs_create_file("ext_hooks", 0444, dbg_dir, vpriv,
 			    &nnp_dbg_ext_hooks_fops);
+	debugfs_create_file("admit_chain", 0644, dbg_dir, vpriv,
+			    &nnp_dbg_admit_chain_fops);
+	debugfs_create_file("pipeline", 0444, dbg_dir, vpriv,
+			    &nnp_dbg_pipeline_fops);
 	debugfs_create_file("pon_status", 0444, dbg_dir, vpriv,
 			    &nnp_dbg_pon_status_fops);
 	debugfs_create_file("pon_hw_regs", 0444, dbg_dir, vpriv,

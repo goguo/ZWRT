@@ -8,6 +8,7 @@
  * `nnp.ko`.
  */
 #include "nnp_flow_table.h"
+#include "nnp_fw_hal.h"
 
 #ifdef __KERNEL__
 #include <linux/string.h>
@@ -254,9 +255,10 @@ int nnp_idm_classify_rx_desc(uint32_t w1, uint32_t m3,
 		return -EINVAL;
 
 	memset(out, 0, sizeof(*out));
-	prim = (default_prim_port >= 1U && default_prim_port <= 6U) ?
+	prim = (default_prim_port >= 1U &&
+		default_prim_port <= NNP_FW_PON_UPLINK_HW_PORT) ?
 	       default_prim_port : 5U;
-	len = (uint16_t)(w1 & 0x3fffU);
+	len = (uint16_t)nnp_fw_idm_desc_len(w1);
 	m3_hi = (uint16_t)((m3 >> 16) & 0xffffU);
 	m3_lo = (uint16_t)(m3 & 0xffffU);
 
@@ -278,9 +280,11 @@ int nnp_idm_classify_rx_desc(uint32_t w1, uint32_t m3,
 		out->is_bridge_hairpin = 1U;
 		out->skb_mark = m3;
 		m3_carries_low_port = false;
-	} else if (m3 == NNP_IDM_FAKEIP_TAG32) {
+	} else if (m3 == NNP_IDM_FAKEIP_TAG32 ||
+		   (m3 & 0xffffffc0U) == 0x46414b00U ||
+		   (m3 & 0xffffffc0U) == 0x464b4900U) {
 		out->is_fakeip_tun = 1U;
-		out->skb_mark = NNP_IDM_FAKEIP_TAG32;
+		out->skb_mark = m3;
 		m3_carries_low_port = false;
 	} else if (m3_hi == NNP_IDM_ACL_TAG_HI16) {
 		out->is_acl_audit = 1U;
@@ -309,11 +313,12 @@ int nnp_idm_classify_rx_desc(uint32_t w1, uint32_t m3,
 		m3_carries_low_port = false;
 	}
 
-	port = (uint8_t)((w1 >> 16) & 0x3fU);
+	port = nnp_fw_idm_desc_src_port(w1);
 	if (port == 0U && m3_carries_low_port && (m3 & 0x3fU) != 0U)
 		port = (uint8_t)(m3 & 0x3fU);
-	if ((port < 1U || port > 6U) && !(port >= 16U && port <= 47U) &&
-	    !(port >= 49U && port <= 51U))
+	if ((port < 1U || port > NNP_FW_PON_UPLINK_HW_PORT) &&
+	    !(port >= NNP_FW_WIFI_132_RX_VPORT_BASE && port <= 47U) &&
+	    !(port >= NNP_FW_WOE_VPORT_2G4 && port <= NNP_FW_WOE_VPORT_6G))
 		port = prim;
 
 	sync64 = nnp_idm_dma_sync_len64(len, buf_cap);
@@ -481,38 +486,47 @@ int nnp_idm_stage_tx_desc_csum(uint64_t dma_addr, uint16_t frame_len,
 		return -EFAULT;
 	if (frame_len < NNP_IDM_ETH_ZLEN || frame_len > NNP_IDM_MAX_TX_BYTES)
 		return -EMSGSIZE;
-	if (is_pon_tx) {
-		if (dst_hw_port != 0U && dst_hw_port != 6U)
-			return -EINVAL;
-		if (hw_csum)
-			return -EINVAL;
-	} else if (dst_hw_port < 1U || dst_hw_port > 6U) {
-		return -EINVAL;
-	}
-	if (hw_csum && (l3_off < NNP_IDM_ETH_HLEN || l3_off > 63U ||
-			l4_off <= l3_off || l4_off > 63U))
-		return -EINVAL;
+	{
+		bool is_soe_lb = !is_pon_tx &&
+				 ((pon_meta4 & NNP_FW_SOE_LOOPBACK_META4_BIT) != 0U);
 
-	len_flags = ((uint32_t)frame_len << 1) |
-		    ((uint32_t)NNP_LEG_IDM_TX_SELECTOR << 24) |
-		    (hw_csum ? NNP_IDM_TX_FLAG_HW_CSUM : 0U);
-	/*
-	 * FG-136 Silicon Law: PON TX uses out_port=0 (`meta0 = 0x00400000`) while
-	 * `ADAPTER_CPU_TX` maps `meta+108` (`meta4`: `qid9` + `gem_id`) into
-	 * `meta[0x1810][15:7]` and `meta[0x1858][15:0]`.
-	 */
-	meta0 = NNP_LEG_IDM_TX_CTRL_BASE |
-		(is_pon_tx ? 0U : (((uint32_t)dst_hw_port & 0x3fU) << 16));
-	if (hw_csum) {
-		meta0 |= ((uint32_t)l3_off * 2U) & 0x7fU;
-		meta0 |= (((uint32_t)l4_off * 2U) & 0x7fU) << 8;
-	}
+		if (is_pon_tx) {
+			if (dst_hw_port != 0U && dst_hw_port != 6U)
+				return -EINVAL;
+			if (hw_csum)
+				return -EINVAL;
+		} else if (is_soe_lb) {
+			if (dst_hw_port > 6U || hw_csum)
+				return -EINVAL;
+		} else if (dst_hw_port < 1U || dst_hw_port > 6U) {
+			return -EINVAL;
+		}
+		if (hw_csum && (l3_off < NNP_IDM_ETH_HLEN || l3_off > 63U ||
+				l4_off <= l3_off || l4_off > 63U))
+			return -EINVAL;
 
-	memset(out_body_words1_to_7, 0, 7U * sizeof(uint32_t));
-	out_body_words1_to_7[0] = nnp_ft_le32_mem(len_flags);
-	out_body_words1_to_7[1] = nnp_ft_le32_mem(meta0);
-	out_body_words1_to_7[5] = nnp_ft_le32_mem(
-		is_pon_tx ? pon_meta4 : 0x08000000U);
+		len_flags = ((uint32_t)frame_len << 1) |
+			    ((uint32_t)NNP_LEG_IDM_TX_SELECTOR << 24) |
+			    (hw_csum ? NNP_IDM_TX_FLAG_HW_CSUM : 0U);
+		/*
+		 * FG-136 Silicon Law: PON TX uses out_port=0 (`meta0 = 0x00400000`) while
+		 * `ADAPTER_CPU_TX` maps `meta+108` (`meta4`: `qid9` + `gem_id`, or SOE
+		 * loopback `r5[30]=1 | src_port6`) into PPU `r5`.
+		 */
+		meta0 = NNP_LEG_IDM_TX_CTRL_BASE |
+			((is_pon_tx || is_soe_lb) ? 0U :
+			 (((uint32_t)dst_hw_port & 0x3fU) << 16));
+		if (hw_csum) {
+			meta0 |= ((uint32_t)l3_off * 2U) & 0x7fU;
+			meta0 |= (((uint32_t)l4_off * 2U) & 0x7fU) << 8;
+		}
+
+		memset(out_body_words1_to_7, 0, 7U * sizeof(uint32_t));
+		out_body_words1_to_7[0] = nnp_ft_le32_mem(len_flags);
+		out_body_words1_to_7[1] = nnp_ft_le32_mem(meta0);
+		out_body_words1_to_7[5] = nnp_ft_le32_mem(
+			(is_pon_tx || is_soe_lb) ? pon_meta4 : 0x08000000U);
+	}
 	*out_addr_le_word0 = nnp_ft_le32_mem((uint32_t)(dma_addr & 0xffffffffULL));
 	return 0;
 }

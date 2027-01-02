@@ -387,8 +387,18 @@
 #define NNP_IDM_TX_SELECTOR		0x0fU
 #define NNP_MAX_GE_PORTS		4U
 #define NNP_RX_BUF_BYTES		2048U
+#define NNP_RX_HEADROOM			128U
+#define NNP_RX_ALLOC_BYTES		(NNP_RX_BUF_BYTES + NNP_RX_HEADROOM)
+#define NNP_RX_CHUNK_ORDER		8U	/* 1 MiB = 256 * 4 KiB buffers */
+#define NNP_RX_CHUNK_STRIDE		4096U
+#define NNP_RX_CHUNK_BUFS		256U
+#define NNP_RX_CHUNK_COUNT		(NNP_IDM_RX_BUF_COUNT / NNP_RX_CHUNK_BUFS)
 static_assert((NNP_RX_BUF_BYTES & 63U) == 0U,
 	      "IDM RX buffer size must be 64B-cacheline aligned");
+static_assert((NNP_RX_HEADROOM & 63U) == 0U,
+	      "IDM RX headroom must be 64B-cacheline aligned");
+static_assert(NNP_RX_CHUNK_COUNT * NNP_RX_CHUNK_BUFS == NNP_IDM_RX_BUF_COUNT,
+	      "RX chunk count must exactly cover NNP_IDM_RX_BUF_COUNT");
 
 /* 32-byte IDM DMA Buffer Descriptor (`1 BD = 1 Contiguous Frame`, FG-002) */
 struct nnp_idm_desc {
@@ -441,13 +451,34 @@ struct nnp_hw_snapshot {
 struct nnp_rx_buf {
 	void *virt;
 	dma_addr_t dma;
+	void *base_virt;
+	dma_addr_t base_dma;
 	bool in_hw;
 };
+
+#define NNP_TX_SLOT_SKB		0U
+#define NNP_TX_SLOT_SOE_SLAB	1U
+#define NNP_TX_SLOT_SOE_RX_POOL	2U
+#define NNP_TX_SLOT_SKB_DIRECT	3U
 
 struct nnp_tx_slot {
 	struct sk_buff *skb;
 	dma_addr_t dma;
 	u32 len;
+	u16 soe_slab_idx;
+	u8  slot_type;
+	u8  soe_idm_q;
+};
+
+/* IDM queue 0 is shared by OMCI and EPON OAM. Protected by q0_tx_lock. */
+struct nnp_q0_stats {
+	u64 epoch;
+	u64 done_delta;
+	u64 done_wraps;
+	u64 reclaimed;
+	u64 excess_events;
+	u64 excess;
+	u64 full;
 };
 
 struct nnp_ge_subport {
@@ -594,8 +625,14 @@ struct nnp_priv {
 	struct net_device *pon_ndev;
 	struct nnp_pon_ctx *pon;
 	u32 ssch_port_rate_kbps[NNP_TM_UNI_HW_PORT_MAX];
+	u32 ssch_port_cap_raw[NNP_TM_UNI_HW_PORT_MAX];
+	bool ssch_port_user_override[NNP_TM_UNI_HW_PORT_MAX];
 	u32 ssch_queue_rate_kbps[NNP_TM_UNI_HW_PORT_MAX * NNP_SSCH_QUEUES_PER_PORT];
+	u32 ssch_queue_cap_raw[NNP_TM_UNI_HW_PORT_MAX * NNP_SSCH_QUEUES_PER_PORT];
 	u8 ssch_port_sp_mask[NNP_TM_UNI_HW_PORT_MAX];
+	struct work_struct companion_pace_work;
+	bool companion_lan_link;
+	int companion_lan_speed;
 	struct notifier_block oc_nb;
 	bool oc_nb_registered;
 	u32 fw_crc32;
@@ -635,6 +672,10 @@ struct nnp_priv {
 	u8 *q0_tx_buf;
 	dma_addr_t q0_tx_dma;
 	struct nnp_rx_buf rx_pool[NNP_IDM_RX_BUF_COUNT];
+	void *rx_chunk_virt[NNP_RX_CHUNK_COUNT];
+	dma_addr_t rx_chunk_dma_base[NNP_RX_CHUNK_COUNT];
+	u32 rx_chunk_dma[NNP_RX_CHUNK_COUNT];
+	bool rx_chunks_ok;
 	u16 rx_dma_ht[NNP_RX_DMA_HT_SIZE];
 	struct nnp_tx_slot tx_slots[NNP_IDM_TX_DEPTH];
 	u16 rx_cons[NNP_IDM_RX_QUEUES];
@@ -643,6 +684,7 @@ struct nnp_priv {
 	u16 tx_cons;
 	u16 tx_done_hw;
 	u16 tx_pending;
+	u16 tx_notify_pending;
 	u16 q0_tx_prod;
 	u16 q0_tx_done_hw;
 	u16 q0_tx_pending;
@@ -665,6 +707,7 @@ struct nnp_priv {
 	u64 tx_pon_data_frames;
 	u64 tx_q0_omci_frames;
 	u64 tx_q0_oam_frames;
+	struct nnp_q0_stats q0_stats;
 	u64 tx_hw_csum_ok;
 	u64 tx_sw_csum_fallback;
 	u32 rx_last_dma;
@@ -770,10 +813,17 @@ int nnp_format_hwdump_v1_json(const struct nnp_hw_snapshot *snap,
 			       size_t out_cap);
 extern const struct ethtool_ops nnp_ethtool_ops;
 
+int nnp_tm_configure_port_shaper_cap_locked(struct nnp_priv *priv,
+					     u8 uni_hw_port, u32 rate_kbps,
+					     u32 cap_raw);
 int nnp_tm_configure_port_shaper_locked(struct nnp_priv *priv, u8 uni_hw_port,
 					 u32 rate_kbps);
 int nnp_tm_configure_port_shaper(struct nnp_priv *priv, u8 uni_hw_port,
 				  u32 rate_kbps);
+int nnp_tm_configure_queue_shaper_cap_locked(struct nnp_priv *priv,
+					      u8 uni_hw_port, u8 qid,
+					      u32 rate_kbps, u16 dwrr_weight,
+					      u32 cap_raw);
 int nnp_tm_configure_queue_shaper_locked(struct nnp_priv *priv,
 					  u8 uni_hw_port, u8 qid,
 					  u32 rate_kbps, u16 dwrr_weight);

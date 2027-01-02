@@ -543,6 +543,7 @@ int nnp_drv_load_firmware(struct nnp_driver *drv,
 	drv->iram_writes_runtime = 0U;
 	memset(drv->fakeip_rss_shadow, 0, sizeof(drv->fakeip_rss_shadow));
 	memset(drv->tun_dport_shadow, 0, sizeof(drv->tun_dport_shadow));
+	memset(drv->tun_prefix_cfg_shadow, 0, sizeof(drv->tun_prefix_cfg_shadow));
 
 	rc = drv_stream_iram_and_spa(drv, fw_buf, drv->manifest.hdr.max_pc,
 				     is_132);
@@ -755,7 +756,7 @@ int nnp_drv_configure_port_attrs(struct nnp_driver *drv, uint8_t hw_port,
 		flags16 &= (uint16_t)(~NNP_SDT0_W1_FLAG_NAT66_MODE);
 	epoch16 = (uint16_t)(drv_le16(&drv->sdt0_mgr.rows[hw_port][14]) + 1U);
 
-	/* Preserve `word2[19:16]` (`roam_gen4`), `word2[23:22]` (`woe_chip_mode2`), `word2[25:24]` (`xlate_en`), & `word2[29:26]` (`tnl_rss/l2_bridge/non_ip_deny/comp_lan_0703`) */
+	/* Preserve `word2[19:16]` (`roam_gen4`), `word2[23:22]` (`woe_chip_mode2`), `word2[25:24]` (`xlate_en`), & `word2[30:26]` (`tnl_rss/l2_bridge/non_ip_deny/comp_lan_0703/strict_untagged`) */
 	{
 		const uint32_t preserve_w2 = NNP_NNP_SDT0_W2_ROAM_GEN4_MASK |
 					     NNP_XLATE_SDT0_W2_FTTR_PHYS_PORT_MASK |
@@ -765,7 +766,8 @@ int nnp_drv_configure_port_attrs(struct nnp_driver *drv, uint8_t hw_port,
 					     NNP_XLATE_SDT0_W2_TNL_RSS_EN |
 					     NNP_XLATE_SDT0_W2_L2_BRIDGE_EN |
 					     NNP_XLATE_SDT0_W2_L2_NON_IP_DENY |
-					     NNP_XLATE_SDT0_W2_COMP_LAN_0703;
+					     NNP_XLATE_SDT0_W2_COMP_LAN_0703 |
+					     NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK;
 		uint32_t old_w2 = drv_le32(&drv->sdt0_mgr.rows[hw_port][8]);
 		uint32_t eff_w2 = (old_w2 & preserve_w2) |
 				  (default_policer_id & ~preserve_w2);
@@ -880,28 +882,31 @@ int nnp_drv_set_port_woe_chip_mode(struct nnp_driver *drv, uint8_t hw_port,
 	return 0;
 }
 
-static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
-				   uint32_t clear_mask, uint32_t set_mask)
+static int drv_sdt0_update_port(struct nnp_driver *drv, uint8_t hw_port,
+				uint32_t clear_mask, uint32_t set_mask,
+				const uint16_t *vid, bool force)
 {
 	uint8_t row16[16];
-	uint16_t default_vid12, flags16, port_mtu16, epoch16;
+	uint16_t old_vid, default_vid12, flags16, port_mtu16, epoch16;
 	uint32_t cur_mask, old_w2, new_w2;
 	int rc;
 
 	if (!drv || !drv->fw_loaded || hw_port >= NNP_SDT0_MAX_PORTS ||
 	    (uint32_t)hw_port >= drv->manifest.hdr.sdt0_eram_depth ||
-	    !drv->sdt0_mgr.seeded[hw_port])
+	    !drv->sdt0_mgr.seeded[hw_port] || (vid && *vid >= 0x0fffU))
 		return -EINVAL;
-	if (drv->manifest.hdr.abi_minor < NNP_ABI_MINOR_XLATE)
+	if (!nnp_fw_manifest_ver_is_abi24(drv->manifest.hdr.abi_major,
+					  drv->manifest.hdr.abi_minor))
 		return -EOPNOTSUPP;
 
 	old_w2 = drv_le32(&drv->sdt0_mgr.rows[hw_port][8]);
 	new_w2 = (old_w2 & ~clear_mask) | set_mask;
-	if (new_w2 == old_w2)
+	old_vid = drv_le16(&drv->sdt0_mgr.rows[hw_port][4]);
+	default_vid12 = vid ? *vid : old_vid;
+	if (!force && new_w2 == old_w2 && old_vid == default_vid12)
 		return 0;
 
 	cur_mask = drv->sdt0_mgr.active_feat_mask[hw_port];
-	default_vid12 = drv_le16(&drv->sdt0_mgr.rows[hw_port][4]);
 	flags16 = drv_le16(&drv->sdt0_mgr.rows[hw_port][6]);
 	port_mtu16 = drv_le16(&drv->sdt0_mgr.rows[hw_port][12]);
 	epoch16 = (uint16_t)(drv_le16(&drv->sdt0_mgr.rows[hw_port][14]) + 1U);
@@ -914,7 +919,8 @@ static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
 		return rc;
 	rc = drv_commit_and_verify_sdt0_row(drv, hw_port, row16);
 	if (rc != 0) {
-		if (drv->hw_ops.eram_write_row16) {
+		/* Do not re-enable the old bridge on a failed recovery write. */
+		if (!force && drv->hw_ops.eram_write_row16) {
 			(void)drv->hw_ops.eram_write_row16(
 				drv->hw_ctx,
 				drv->manifest.hdr.sdt0_eram_base_blk,
@@ -927,11 +933,18 @@ static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
 	return 0;
 }
 
+static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
+				   uint32_t clear_mask, uint32_t set_mask)
+{
+	return drv_sdt0_update_port(drv, hw_port, clear_mask, set_mask,
+				    NULL, false);
+}
+
 int nnp_drv_set_port_xlate_enable(struct nnp_driver *drv, uint8_t hw_port,
 				     bool xlate46_en, bool xlate64_en)
 {
-	uint32_t set_m = (xlate46_en ? NNP_XLATE_SDT0_W2_XLATE46_EN : 0U) |
-			 (xlate64_en ? NNP_XLATE_SDT0_W2_XLATE64_EN : 0U);
+	uint32_t set_m = nnp_fw_pack_sdt0_w2_xlate46_en(xlate46_en ? 1U : 0U) |
+			 nnp_fw_pack_sdt0_w2_xlate64_en(xlate64_en ? 1U : 0U);
 
 	return drv_sdt0_update_w2_bits(drv, hw_port,
 				       NNP_XLATE_SDT0_W2_XLATE_MASK, set_m);
@@ -940,20 +953,56 @@ int nnp_drv_set_port_xlate_enable(struct nnp_driver *drv, uint8_t hw_port,
 int nnp_drv_set_port_l2_bridge_enable(struct nnp_driver *drv, uint8_t hw_port,
 				      bool enable)
 {
-	uint32_t mask = NNP_XLATE_SDT0_W2_L2_BRIDGE_EN |
-			NNP_XLATE_SDT0_W2_L2_NON_IP_DENY;
-	uint32_t set_m = enable ? NNP_XLATE_SDT0_W2_L2_BRIDGE_EN :
-				  NNP_XLATE_SDT0_W2_L2_NON_IP_DENY;
+	uint32_t mask = NNP_FW_BF_SDT0_W2_L2_BRIDGE_EN_MASK |
+			NNP_FW_BF_SDT0_W2_L2_NON_IP_DENY_MASK;
+	uint32_t set_m = enable ? nnp_fw_pack_sdt0_w2_l2_bridge_en(1U) :
+				  nnp_fw_pack_sdt0_w2_l2_non_ip_deny(1U);
 
 	return drv_sdt0_update_w2_bits(drv, hw_port, mask, set_m);
+}
+
+int nnp_drv_set_port_default_vid(struct nnp_driver *drv, uint8_t hw_port,
+				 uint16_t default_vid12)
+{
+	return drv_sdt0_update_port(drv, hw_port, 0U, 0U,
+				    &default_vid12, false);
+}
+
+int nnp_drv_set_port_l2_config_ex(struct nnp_driver *drv, uint8_t hw_port,
+				  bool enable, bool comp_lan_0703,
+				  bool strict_untagged,
+				  uint16_t default_vid12, bool force)
+{
+	uint32_t mask = NNP_FW_BF_SDT0_W2_L2_BRIDGE_EN_MASK |
+			NNP_FW_BF_SDT0_W2_L2_NON_IP_DENY_MASK |
+			NNP_FW_BF_SDT0_W2_COMP_LAN_0703_MASK |
+			NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK;
+	uint32_t set_m = enable ? nnp_fw_pack_sdt0_w2_l2_bridge_en(1U) :
+				  nnp_fw_pack_sdt0_w2_l2_non_ip_deny(1U);
+
+	if (enable && comp_lan_0703)
+		set_m |= nnp_fw_pack_sdt0_w2_comp_lan_0703(1U);
+	if (enable && strict_untagged)
+		set_m |= nnp_fw_pack_sdt0_w2_l2_strict_untagged(1U);
+	return drv_sdt0_update_port(drv, hw_port, mask, set_m,
+				    &default_vid12, force);
+}
+
+int nnp_drv_set_port_l2_config(struct nnp_driver *drv, uint8_t hw_port,
+			       bool enable, bool comp_lan_0703,
+			       uint16_t default_vid12, bool force)
+{
+	return nnp_drv_set_port_l2_config_ex(drv, hw_port, enable,
+					     comp_lan_0703, false,
+					     default_vid12, force);
 }
 
 int nnp_drv_set_port_comp_lan_0703_enable(struct nnp_driver *drv,
 					  uint8_t hw_port, bool enable)
 {
 	return drv_sdt0_update_w2_bits(
-		drv, hw_port, NNP_XLATE_SDT0_W2_COMP_LAN_0703,
-		enable ? NNP_XLATE_SDT0_W2_COMP_LAN_0703 : 0U);
+		drv, hw_port, NNP_FW_BF_SDT0_W2_COMP_LAN_0703_MASK,
+		nnp_fw_pack_sdt0_w2_comp_lan_0703(enable ? 1U : 0U));
 }
 
 int nnp_drv_set_port_tnl_rss_enable(struct nnp_driver *drv, uint8_t hw_port,
@@ -994,6 +1043,80 @@ int nnp_drv_tnl_4in6_peer_set(struct nnp_driver *drv, uint8_t peer_id6,
 	return drv->hw_ops.eram_write_row16(drv->hw_ctx, te->base_blk_or_cap,
 					    (uint32_t)peer_id6 * 2U + 1U,
 					    row_dst);
+}
+
+int nnp_drv_soe_tnl_set(struct nnp_driver *drv, uint16_t slot_idx9,
+			uint8_t tnl_type3, uint8_t backend_id4,
+			uint8_t rx_q4, uint8_t rss_mode4,
+			uint8_t flags4, uint16_t tunnel_id12,
+			uint32_t match_key_lo, uint32_t match_key_hi,
+			uint32_t aux_meta)
+{
+	const struct nnp_logical_table_entry *te;
+	uint8_t row[16];
+	uint32_t w0;
+
+	if (!drv || !drv->fw_loaded || slot_idx9 >= NNP_SDT23_SOE_TNL_DEPTH)
+		return -EINVAL;
+	te = nnp_find_logical_table(&drv->manifest,
+				    NNP_SDT23_SOE_TNL_LOGICAL_ID);
+	if (!te || te->storage_type != NNP_STORAGE_SMMU0_ERAM)
+		return -EOPNOTSUPP;
+	if (!drv->hw_ops.eram_write_row16)
+		return 0;
+
+	w0 = nnp_fw_encode_sdt23_w0(tnl_type3, backend_id4, rx_q4,
+				    rss_mode4, flags4, tunnel_id12);
+	drv_put_le32(&row[0], w0);
+	drv_put_le32(&row[4], match_key_lo);
+	drv_put_le32(&row[8], match_key_hi);
+	drv_put_le32(&row[12], aux_meta);
+	return drv_commit_and_verify_eram_row(drv, te->base_blk_or_cap,
+					      slot_idx9, row);
+}
+
+int nnp_drv_soe_tnl_clear(struct nnp_driver *drv, uint16_t slot_idx9)
+{
+	const struct nnp_logical_table_entry *te;
+	static const uint8_t zero16[16] = { 0 };
+
+	if (!drv || !drv->fw_loaded || slot_idx9 >= NNP_SDT23_SOE_TNL_DEPTH)
+		return -EINVAL;
+	te = nnp_find_logical_table(&drv->manifest,
+				    NNP_SDT23_SOE_TNL_LOGICAL_ID);
+	if (!te || te->storage_type != NNP_STORAGE_SMMU0_ERAM)
+		return -EOPNOTSUPP;
+	if (!drv->hw_ops.eram_write_row16)
+		return 0;
+
+	return drv->hw_ops.eram_write_row16(drv->hw_ctx, te->base_blk_or_cap,
+					    slot_idx9, zero16);
+}
+
+int nnp_drv_soe_tnl_flush_all(struct nnp_driver *drv)
+{
+	const struct nnp_logical_table_entry *te;
+	static const uint8_t zero16[16] = { 0 };
+	uint32_t i;
+	int rc;
+
+	if (!drv || !drv->fw_loaded)
+		return -EINVAL;
+	te = nnp_find_logical_table(&drv->manifest,
+				    NNP_SDT23_SOE_TNL_LOGICAL_ID);
+	if (!te || te->storage_type != NNP_STORAGE_SMMU0_ERAM)
+		return -EOPNOTSUPP;
+	if (!drv->hw_ops.eram_write_row16)
+		return 0;
+
+	for (i = 0U; i < te->depth_entries && i < NNP_SDT23_SOE_TNL_DEPTH; ++i) {
+		rc = drv->hw_ops.eram_write_row16(drv->hw_ctx,
+						  te->base_blk_or_cap,
+						  i, zero16);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
 }
 
 static int drv_pack_sdt10_4in6_key(uint32_t sip_be, uint32_t dip_be,
@@ -1309,7 +1432,7 @@ static int drv_prepare_pon_nh_if_needed(const struct nnp_driver *drv,
 	if (!drv->pon.present_in_fw)
 		return -ENODEV;
 	nh->pon_uplink = 1U;
-	if (nh->pon_gem_id == 0U) {
+	if (nh->pon_gem_id == 0U && !nh->pon_llid0) {
 		rc = nnp_pon_lookup_gem_by_vlan(drv, vid12, &gem, &qid9);
 		if (rc != 0)
 			return rc;
@@ -2695,16 +2818,15 @@ int nnp_drv_set_port_fttr_roam(struct nnp_driver *drv, uint8_t hw_port,
 int nnp_drv_set_port_fttr_companion(struct nnp_driver *drv, uint8_t hw_port,
 				    bool enable, uint8_t phys_port4)
 {
-	uint32_t mask = NNP_XLATE_SDT0_W2_FTTR_COMPANION_0702 |
-			NNP_XLATE_SDT0_W2_FTTR_PHYS_PORT_MASK;
+	uint32_t mask = NNP_FW_BF_SDT0_W2_FTTR_COMPANION_0702_MASK |
+			NNP_FW_BF_SDT0_W2_FTTR_PHYS_PORT_MASK;
 	uint32_t set_m = 0U;
 
 	if (phys_port4 > 0x0fU)
 		return -EINVAL;
 	if (enable)
-		set_m = NNP_XLATE_SDT0_W2_FTTR_COMPANION_0702 |
-			(((uint32_t)phys_port4 & 0x0fU) <<
-			 NNP_XLATE_SDT0_W2_FTTR_PHYS_PORT_SHIFT);
+		set_m = nnp_fw_pack_sdt0_w2_fttr_companion_0702(1U) |
+			nnp_fw_pack_sdt0_w2_fttr_phys_port((uint32_t)phys_port4);
 	return drv_sdt0_update_w2_bits(drv, hw_port, mask, set_m);
 }
 
@@ -2774,12 +2896,208 @@ int nnp_drv_tun_dport_set_port(struct nnp_driver *drv, bool is_udp,
 	return 0;
 }
 
+uint32_t nnp_drv_tun_dport_count_bits(const struct nnp_driver *drv)
+{
+	uint32_t slice, active_bits = 0U;
+
+	if (!drv || !drv->fw_loaded)
+		return 0U;
+
+	for (slice = 0U; slice < 2048U; ++slice) {
+		const uint8_t *row = drv->tun_dport_shadow[slice];
+		uint32_t w0 = drv_le32(&row[0]);
+		uint64_t m;
+
+		if ((w0 & 0x80000000U) == 0U)
+			continue;
+		m = (uint64_t)drv_le32(&row[4]) |
+		    ((uint64_t)drv_le32(&row[8]) << 32);
+		while (m) {
+			m &= m - 1ULL;
+			active_bits++;
+		}
+	}
+	return active_bits;
+}
+
+int nnp_drv_tun_dport_set_enable(struct nnp_driver *drv, bool enable)
+{
+	const struct nnp_logical_table_entry *te16;
+	uint8_t p;
+	int rc;
+
+	if (!drv || !drv->fw_loaded)
+		return -EINVAL;
+	te16 = nnp_find_logical_table(&drv->manifest,
+				      NNP_SDT16_TUN_DPORT_BITMAP_LOGICAL_ID);
+	if (!te16) {
+		drv->tun_dport_fallback_noop++;
+		return 0;
+	}
+
+	for (p = 0U; p < NNP_SDT0_MAX_PORTS &&
+		     (uint32_t)p < drv->manifest.hdr.sdt0_eram_depth; ++p) {
+		if (!drv->sdt0_mgr.seeded[p])
+			continue;
+		rc = nnp_drv_set_port_w1_flag(
+			drv, p, NNP_SDT0_W1_FLAG_TUN_DPORT_EN, enable);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
+int nnp_drv_tun_fakeip_set_enable(struct nnp_driver *drv, bool enable)
+{
+	uint64_t seeded_bmap = 0ULL;
+	uint8_t p;
+
+	if (!drv || !drv->fw_loaded)
+		return -EINVAL;
+	if ((drv->manifest.hdr.supported_feature_mask &
+	     NNP_FEAT_TUN_FAKEIP) == 0U)
+		return 0;
+
+	for (p = 0U; p < NNP_SDT0_MAX_PORTS &&
+		     (uint32_t)p < drv->manifest.hdr.sdt0_eram_depth; ++p) {
+		if (drv->sdt0_mgr.seeded[p])
+			seeded_bmap |= 1ULL << p;
+	}
+	if (seeded_bmap == 0ULL)
+		return 0;
+	return nnp_drv_set_feature_ports(drv, seeded_bmap,
+					 NNP_FEAT_TUN_FAKEIP, enable);
+}
+
+static void nnp_tun_prefix_word_range(uint32_t word_be, uint8_t plen,
+				      uint8_t word_idx, uint32_t *out_lo,
+				      uint32_t *out_size_m1)
+{
+	uint32_t bit_start = (uint32_t)word_idx * 32U;
+	uint32_t mask;
+
+	if ((uint32_t)plen >= bit_start + 32U) {
+		mask = 0xffffffffU;
+	} else if ((uint32_t)plen <= bit_start) {
+		mask = 0U;
+	} else {
+		uint32_t rem = (uint32_t)plen - bit_start;
+
+		mask = 0xffffffffU << (32U - rem);
+	}
+	*out_lo = word_be & mask;
+	*out_size_m1 = ~mask;
+}
+
+int nnp_drv_tun_set_prefix_cfg(struct nnp_driver *drv,
+			       const struct nnp_tun_prefix_cfg *cfg)
+{
+	const struct nnp_logical_table_entry *te22;
+	uint8_t rows[3][16];
+	uint32_t ctrl = 0U;
+	bool need_ext_flag = false;
+	uint8_t p, r;
+	int rc;
+
+	if (!drv || !drv->fw_loaded)
+		return -EINVAL;
+	te22 = nnp_find_logical_table(&drv->manifest,
+				      NNP_SDT24_TUN_PREFIX_CFG_LOGICAL_ID);
+	if (!te22 || te22->storage_type != NNP_STORAGE_SMMU0_ERAM)
+		return 0;
+
+	memset(rows, 0, sizeof(rows));
+	if (cfg) {
+		if (cfg->has_v4 && cfg->v4_prefix_len >= 1U &&
+		    cfg->v4_prefix_len <= 32U) {
+			uint32_t v4_lo = 0U, v4_size_m1 = 0U;
+
+			nnp_tun_prefix_word_range(cfg->v4_net_be,
+						  cfg->v4_prefix_len, 0U,
+						  &v4_lo, &v4_size_m1);
+			drv_put_le32(&rows[0][4], v4_lo);
+			drv_put_le32(&rows[0][8], v4_size_m1);
+			if (v4_lo != 0xc6120000U || v4_size_m1 != 0x0001ffffU) {
+				ctrl |= NNP_TUN_CFG_F_V4_PREFIX;
+				need_ext_flag = true;
+			}
+		}
+		if (cfg->has_v6 && cfg->v6_prefix_len >= 1U &&
+		    cfg->v6_prefix_len <= 128U) {
+			uint32_t lo[4], sz[4];
+			uint8_t k;
+
+			for (k = 0U; k < 4U; ++k)
+				nnp_tun_prefix_word_range(cfg->v6_net_be[k],
+							  cfg->v6_prefix_len, k,
+							  &lo[k], &sz[k]);
+			drv_put_le32(&rows[1][0], lo[0]);
+			drv_put_le32(&rows[1][4], sz[0]);
+			drv_put_le32(&rows[1][8], lo[1]);
+			drv_put_le32(&rows[1][12], sz[1]);
+			drv_put_le32(&rows[2][0], lo[2]);
+			drv_put_le32(&rows[2][4], sz[2]);
+			drv_put_le32(&rows[2][8], lo[3]);
+			drv_put_le32(&rows[2][12], sz[3]);
+			ctrl |= NNP_TUN_CFG_F_V6_PREFIX;
+			if (cfg->v6_prefix_len > 64U)
+				ctrl |= NNP_TUN_CFG_F_V6_CHECK_LO64;
+			if ((lo[0] >> 25) != 0x7eU ||
+			    ((lo[0] + sz[0]) >> 25) != 0x7eU)
+				need_ext_flag = true;
+		}
+		if (cfg->v4_realip_dport) {
+			ctrl |= NNP_TUN_CFG_F_V4_REALIP_DPORT;
+			need_ext_flag = true;
+		}
+		if (cfg->v6_realip_dport) {
+			ctrl |= NNP_TUN_CFG_F_V6_REALIP_DPORT;
+			need_ext_flag = true;
+		}
+		drv_put_le32(&rows[0][0], ctrl);
+	}
+
+	if (!need_ext_flag) {
+		for (p = 0U; p < NNP_SDT0_MAX_PORTS &&
+			     (uint32_t)p < drv->manifest.hdr.sdt0_eram_depth; ++p) {
+			if (!drv->sdt0_mgr.seeded[p])
+				continue;
+			rc = nnp_drv_set_port_w1_flag(
+				drv, p, NNP_SDT0_W1_FLAG_TUN_PREFIX_CFG_EN,
+				false);
+			if (rc != 0)
+				return rc;
+		}
+	}
+
+	for (r = 0U; r < 3U && (uint32_t)r < te22->depth_entries; ++r) {
+		rc = drv_commit_and_verify_eram_row(drv, te22->base_blk_or_cap,
+						    r, rows[r]);
+		if (rc != 0)
+			return rc;
+		memcpy(drv->tun_prefix_cfg_shadow[r], rows[r], 16U);
+	}
+
+	if (need_ext_flag) {
+		for (p = 0U; p < NNP_SDT0_MAX_PORTS &&
+			     (uint32_t)p < drv->manifest.hdr.sdt0_eram_depth; ++p) {
+			if (!drv->sdt0_mgr.seeded[p])
+				continue;
+			rc = nnp_drv_set_port_w1_flag(
+				drv, p, NNP_SDT0_W1_FLAG_TUN_PREFIX_CFG_EN,
+				true);
+			if (rc != 0)
+				return rc;
+		}
+	}
+	return 0;
+}
+
 int nnp_drv_tun_dport_clear_all(struct nnp_driver *drv)
 {
 	const struct nnp_logical_table_entry *te16;
 	uint8_t zero16[16];
 	uint32_t i;
-	uint8_t p;
 	int rc;
 
 	if (!drv || !drv->fw_loaded)
@@ -2792,18 +3110,9 @@ int nnp_drv_tun_dport_clear_all(struct nnp_driver *drv)
 	}
 
 	/* Disarm SDT 0 TUN_DPORT_EN FIRST before clearing SDT 16 rows */
-	for (p = 0U; p < NNP_SDT0_MAX_PORTS &&
-		     (uint32_t)p < drv->manifest.hdr.sdt0_eram_depth; ++p) {
-		if (!drv->sdt0_mgr.seeded[p])
-			continue;
-		if ((drv_le16(&drv->sdt0_mgr.rows[p][6]) &
-		     NNP_SDT0_W1_FLAG_TUN_DPORT_EN) != 0U) {
-			rc = nnp_drv_set_port_w1_flag(
-				drv, p, NNP_SDT0_W1_FLAG_TUN_DPORT_EN, false);
-			if (rc != 0)
-				return rc;
-		}
-	}
+	rc = nnp_drv_tun_dport_set_enable(drv, false);
+	if (rc != 0)
+		return rc;
 
 	memset(zero16, 0, sizeof(zero16));
 	for (i = 0U; i < 2048U && i < te16->depth_entries; ++i) {
@@ -2816,6 +3125,7 @@ int nnp_drv_tun_dport_clear_all(struct nnp_driver *drv)
 			return rc;
 	}
 	memset(drv->tun_dport_shadow, 0, sizeof(drv->tun_dport_shadow));
+	memset(drv->tun_prefix_cfg_shadow, 0, sizeof(drv->tun_prefix_cfg_shadow));
 	memset(drv->tun_dport_dirty, 0, sizeof(drv->tun_dport_dirty));
 	drv->tun_dport_slices_configured = 0U;
 	return 0;
@@ -2827,8 +3137,6 @@ int nnp_drv_tun_dport_apply_bitmap(struct nnp_driver *drv,
 {
 	const struct nnp_logical_table_entry *te16;
 	uint32_t slice, active_bits = 0U;
-	uint64_t seeded_bmap = 0ULL;
-	uint8_t p;
 	int rc;
 
 	if (out_active_bits)
@@ -2866,21 +3174,14 @@ int nnp_drv_tun_dport_apply_bitmap(struct nnp_driver *drv,
 		}
 	}
 
-	for (p = 0U; p < NNP_SDT0_MAX_PORTS &&
-		     (uint32_t)p < drv->manifest.hdr.sdt0_eram_depth; ++p) {
-		if (!drv->sdt0_mgr.seeded[p])
-			continue;
-		seeded_bmap |= 1ULL << p;
-		rc = nnp_drv_set_port_w1_flag(
-			drv, p, NNP_SDT0_W1_FLAG_TUN_DPORT_EN,
-			active_bits > 0U);
+	rc = nnp_drv_tun_dport_set_enable(drv, active_bits > 0U);
+	if (rc != 0)
+		return rc;
+	if (active_bits > 0U) {
+		rc = nnp_drv_tun_fakeip_set_enable(drv, true);
 		if (rc != 0)
 			return rc;
 	}
-	if (active_bits > 0U && seeded_bmap != 0ULL &&
-	    (drv->manifest.hdr.supported_feature_mask & NNP_FEAT_TUN_FAKEIP))
-		(void)nnp_drv_set_feature_ports(drv, seeded_bmap,
-						NNP_FEAT_TUN_FAKEIP, true);
 	if (out_active_bits)
 		*out_active_bits = active_bits;
 	return 0;
@@ -3182,7 +3483,6 @@ static bool drv_sim_s2_l2_or_woe(const struct nnp_driver *drv,
 	*out_dst_iso_grp = 0U;
 
 	if (is_mcast && !is_bcast &&
-	    drv->manifest.hdr.abi_minor >= NNP_ABI_MINOR_NNP &&
 	    drv_is_linklocal_ctrl_mcast(pkt)) {
 		*io_r28 = (*io_r28 & ~(3U << 18)) |
 			  ((uint32_t)NNP_ACT_PUNT_CPU << 18);
@@ -3285,8 +3585,7 @@ static bool drv_sim_s2_l2_or_woe(const struct nnp_driver *drv,
 		}
 	}
 
-	if (is_mcast && !is_bcast &&
-	    drv->manifest.hdr.abi_minor >= NNP_ABI_MINOR_NNP) {
+	if (is_mcast && !is_bcast) {
 		*io_r28 = (*io_r28 & ~(3U << 18)) |
 			  ((uint32_t)NNP_ACT_PUNT_CPU << 18);
 		*io_r29 = (*io_r29 & ~(0x01ffU << 12)) |
@@ -3403,7 +3702,7 @@ int nnp_drv_sim_fastpath_eval(const struct nnp_driver *drv,
 		return -EINVAL;
 
 	memset(out, 0, sizeof(*out));
-	is_nnp = (drv->manifest.hdr.abi_minor >= NNP_ABI_MINOR_NNP);
+	is_nnp = true;
 
 	/* Stage S0: Single CSE `SDT 0` ERAM lookup (`eram_lookups = 1`) */
 	sdt0_row = drv->sdt0_mgr.rows[pkt->in_port6];
@@ -3464,46 +3763,237 @@ int nnp_drv_sim_fastpath_eval(const struct nnp_driver *drv,
 						      false, &out->tail);
 	}
 
-	/* Stage S2: FakeIP `198.18.0.0/15` + optional `SDT 16` `TUN_DPORT` filter */
-	if (pkt->is_ipv4 && (feat_mask & NNP_FEAT_TUN_FAKEIP) != 0U &&
-	    nnp_fakeip_match_and_bucket6(pkt->v4_sip, pkt->v4_dip,
-					    pkt->sport, pkt->dport, &bucket6)) {
-		if (is_nnp &&
-		    (sdt0_flags16 & NNP_SDT0_W1_FLAG_TUN_DPORT_EN) != 0U &&
-		    (pkt->proto == 6U || pkt->proto == 17U)) {
-			uint16_t slice11 = nnp_tun_dport_slice_index(
-				pkt->proto == 17U, pkt->dport);
-			const uint8_t *trow = drv->tun_dport_shadow[slice11];
-			uint32_t tw0 = drv_le32(&trow[0]);
+	/* Stage S2: FakeIP (`SDT 22` configurable v4/v6 + `SDT 16` `TUN_DPORT` + `SDT 15` RSS) */
+	if (pkt->is_ipv4 && (feat_mask & NNP_FEAT_TUN_FAKEIP) != 0U) {
+		bool ext_en = (sdt0_flags16 &
+			       NNP_SDT0_W1_FLAG_TUN_PREFIX_CFG_EN) != 0U;
+		bool v4_hit = false;
+		bool v4_realip_hit = false;
+		uint32_t ctrl = 0U;
+
+		if (ext_en) {
+			const uint8_t *r0 = drv->tun_prefix_cfg_shadow[0];
 
 			out->eram_lookups++;
-			if ((tw0 & 0x80000000U) != 0U) {
-				uint64_t mask64 =
-					(uint64_t)drv_le32(&trow[4]) |
-					((uint64_t)drv_le32(&trow[8]) << 32);
+			ctrl = drv_le32(&r0[0]);
+			if ((ctrl & NNP_TUN_CFG_F_V4_PREFIX) != 0U) {
+				uint32_t lo = drv_le32(&r0[4]);
+				uint32_t sz = drv_le32(&r0[8]);
 
-				tun_allow_fakeip =
-					((mask64 >> (pkt->dport & 63U)) & 1ULL) != 0ULL;
+				v4_hit = ((pkt->v4_dip - lo) <= sz);
+			} else {
+				v4_hit = ((pkt->v4_dip & 0xfffe0000U) ==
+					  0xc6120000U);
 			}
+			if (!v4_hit &&
+			    (ctrl & NNP_TUN_CFG_F_V4_REALIP_DPORT) != 0U &&
+			    is_nnp &&
+			    (sdt0_flags16 & NNP_SDT0_W1_FLAG_TUN_DPORT_EN) != 0U &&
+			    (pkt->proto == 6U || pkt->proto == 17U)) {
+				uint16_t slice11 = nnp_tun_dport_slice_index(
+					pkt->proto == 17U, pkt->dport);
+				const uint8_t *trow =
+					drv->tun_dport_shadow[slice11];
+				uint32_t tw0 = drv_le32(&trow[0]);
+
+				out->eram_lookups++;
+				if ((tw0 & 0x80000000U) != 0U) {
+					uint64_t mask64 =
+						(uint64_t)drv_le32(&trow[4]) |
+						((uint64_t)drv_le32(&trow[8])
+						 << 32);
+
+					v4_realip_hit =
+						((mask64 >> (pkt->dport & 63U)) &
+						 1ULL) != 0ULL;
+				}
+			}
+		} else {
+			v4_hit = ((pkt->v4_dip & 0xfffe0000U) == 0xc6120000U);
 		}
 
-		if (tun_allow_fakeip) {
-			const uint8_t *f_row = drv->fakeip_rss_shadow[bucket6];
-			uint32_t fw0 = drv_le32(&f_row[0]);
-			bool f_hit = (fw0 & 0x80000000U) != 0U;
-			uint8_t q4 = f_hit ? (uint8_t)(fw0 & 0x0fU) : 0U;
+		if (v4_hit || v4_realip_hit) {
+			uint32_t fold = pkt->v4_sip ^ pkt->v4_dip;
+
+			if (pkt->proto == 6U || pkt->proto == 17U)
+				fold ^= (((uint32_t)pkt->sport << 16) |
+					 (uint32_t)pkt->dport);
+			bucket6 = (uint8_t)(((fold >> 16) ^ (fold >> 6) ^ fold) &
+					    0x3fU);
+
+			if (v4_hit && is_nnp &&
+			    (sdt0_flags16 & NNP_SDT0_W1_FLAG_TUN_DPORT_EN) != 0U &&
+			    (pkt->proto == 6U || pkt->proto == 17U)) {
+				uint16_t slice11 = nnp_tun_dport_slice_index(
+					pkt->proto == 17U, pkt->dport);
+				const uint8_t *trow =
+					drv->tun_dport_shadow[slice11];
+				uint32_t tw0 = drv_le32(&trow[0]);
+
+				out->eram_lookups++;
+				if ((tw0 & 0x80000000U) != 0U) {
+					uint64_t mask64 =
+						(uint64_t)drv_le32(&trow[4]) |
+						((uint64_t)drv_le32(&trow[8])
+						 << 32);
+
+					tun_allow_fakeip =
+						((mask64 >> (pkt->dport & 63U)) &
+						 1ULL) != 0ULL;
+				}
+			}
+
+			if (v4_realip_hit || tun_allow_fakeip) {
+				const uint8_t *f_row =
+					drv->fakeip_rss_shadow[bucket6];
+				uint32_t fw0 = drv_le32(&f_row[0]);
+				bool f_hit = (fw0 & 0x80000000U) != 0U;
+				uint8_t q4 = f_hit ? (uint8_t)(fw0 & 0x0fU) : 0U;
+
+				out->eram_lookups++;
+				out->matched_sdt_no =
+					NNP_SDT15_FAKEIP_RSS_SDT_NO;
+				r28 = (r28 & ~(3U << 18)) |
+				      ((uint32_t)NNP_ACT_PUNT_CPU << 18);
+				r29 = (r29 & ~(0x01ffU << 12)) |
+				      ((uint32_t)q4 << 12) | (1U << 30);
+				r25 = (f_hit && drv_le32(&f_row[4]) != 0U) ?
+				      drv_le32(&f_row[4]) :
+				      (NNP_FAKEIP_PUNT_MAGIC_HI |
+				       (uint32_t)bucket6);
+				return nnp_eval_egress_common_tail(
+					r28, r29, r25, cur_len, false,
+					&out->tail);
+			}
+		}
+	} else if (pkt->is_ipv6 && (feat_mask & NNP_FEAT_NAT_V6) != 0U &&
+		   (feat_mask & NNP_FEAT_TUN_FAKEIP) != 0U &&
+		   (pkt->proto == 6U || pkt->proto == 17U)) {
+		bool ext_en = (sdt0_flags16 &
+			       NNP_SDT0_W1_FLAG_TUN_PREFIX_CFG_EN) != 0U;
+
+		if (ext_en || (pkt->v6_dip[0] >> 25) == 0x7eU) {
+			const uint8_t *r0 = drv->tun_prefix_cfg_shadow[0];
+			uint32_t ctrl = drv_le32(&r0[0]);
+			bool v6_hit = false;
+			bool v6_realip_hit = false;
 
 			out->eram_lookups++;
-			out->matched_sdt_no = NNP_SDT15_FAKEIP_RSS_SDT_NO;
-			r28 = (r28 & ~(3U << 18)) |
-			      ((uint32_t)NNP_ACT_PUNT_CPU << 18);
-			r29 = (r29 & ~(0x01ffU << 12)) |
-			      ((uint32_t)q4 << 12) | (1U << 30);
-			r25 = (f_hit && drv_le32(&f_row[4]) != 0U) ?
-			      drv_le32(&f_row[4]) :
-			      (NNP_FAKEIP_PUNT_MAGIC_HI | (uint32_t)bucket6);
-			return nnp_eval_egress_common_tail(
-				r28, r29, r25, cur_len, false, &out->tail);
+			if ((ctrl & NNP_TUN_CFG_F_V6_PREFIX) != 0U) {
+				const uint8_t *r1 =
+					drv->tun_prefix_cfg_shadow[1];
+				uint32_t lo0 = drv_le32(&r1[0]);
+				uint32_t sz0 = drv_le32(&r1[4]);
+				uint32_t lo1 = drv_le32(&r1[8]);
+				uint32_t sz1 = drv_le32(&r1[12]);
+
+				out->eram_lookups++;
+				if ((pkt->v6_dip[0] - lo0) <= sz0 &&
+				    (pkt->v6_dip[1] - lo1) <= sz1) {
+					v6_hit = true;
+					if ((ctrl & NNP_TUN_CFG_F_V6_CHECK_LO64) != 0U) {
+						const uint8_t *r2 =
+							drv->tun_prefix_cfg_shadow[2];
+						uint32_t lo2 = drv_le32(&r2[0]);
+						uint32_t sz2 = drv_le32(&r2[4]);
+						uint32_t lo3 = drv_le32(&r2[8]);
+						uint32_t sz3 = drv_le32(&r2[12]);
+
+						out->eram_lookups++;
+						if ((pkt->v6_dip[2] - lo2) > sz2 ||
+						    (pkt->v6_dip[3] - lo3) > sz3)
+							v6_hit = false;
+					}
+				}
+			}
+
+			if (!v6_hit &&
+			    (ctrl & NNP_TUN_CFG_F_V6_REALIP_DPORT) != 0U &&
+			    is_nnp &&
+			    (sdt0_flags16 & NNP_SDT0_W1_FLAG_TUN_DPORT_EN) != 0U) {
+				uint16_t slice11 = nnp_tun_dport_slice_index(
+					pkt->proto == 17U, pkt->dport);
+				const uint8_t *trow =
+					drv->tun_dport_shadow[slice11];
+				uint32_t tw0 = drv_le32(&trow[0]);
+
+				out->eram_lookups++;
+				if ((tw0 & 0x80000000U) != 0U) {
+					uint64_t mask64 =
+						(uint64_t)drv_le32(&trow[4]) |
+						((uint64_t)drv_le32(&trow[8])
+						 << 32);
+
+					v6_realip_hit =
+						((mask64 >> (pkt->dport & 63U)) &
+						 1ULL) != 0ULL;
+				}
+			}
+
+			if (v6_hit || v6_realip_hit) {
+				bool allow_v6 = true;
+
+				if (v6_hit && is_nnp &&
+				    (sdt0_flags16 & NNP_SDT0_W1_FLAG_TUN_DPORT_EN) != 0U) {
+					uint16_t slice11 =
+						nnp_tun_dport_slice_index(
+							pkt->proto == 17U,
+							pkt->dport);
+					const uint8_t *trow =
+						drv->tun_dport_shadow[slice11];
+					uint32_t tw0 = drv_le32(&trow[0]);
+
+					out->eram_lookups++;
+					if ((tw0 & 0x80000000U) != 0U) {
+						uint64_t mask64 =
+							(uint64_t)drv_le32(&trow[4]) |
+							((uint64_t)drv_le32(&trow[8])
+							 << 32);
+
+						allow_v6 =
+							((mask64 >> (pkt->dport & 63U)) &
+							 1ULL) != 0ULL;
+					}
+				}
+
+				if (v6_realip_hit || allow_v6) {
+					uint32_t fold =
+						pkt->v6_sip[0] ^ pkt->v6_sip[1] ^
+						pkt->v6_sip[2] ^ pkt->v6_sip[3] ^
+						pkt->v6_dip[0] ^ pkt->v6_dip[1] ^
+						pkt->v6_dip[2] ^ pkt->v6_dip[3] ^
+						(((uint32_t)pkt->sport << 16) |
+						 (uint32_t)pkt->dport);
+					const uint8_t *f_row;
+					uint32_t fw0;
+					bool f_hit;
+					uint8_t q4;
+
+					bucket6 = (uint8_t)(((fold >> 16) ^
+							     (fold >> 6) ^
+							     fold) &
+							    0x3fU);
+					f_row = drv->fakeip_rss_shadow[bucket6];
+					fw0 = drv_le32(&f_row[0]);
+					f_hit = (fw0 & 0x80000000U) != 0U;
+					q4 = f_hit ? (uint8_t)(fw0 & 0x0fU) : 0U;
+
+					out->eram_lookups++;
+					out->matched_sdt_no =
+						NNP_SDT15_FAKEIP_RSS_SDT_NO;
+					r28 = (r28 & ~(3U << 18)) |
+					      ((uint32_t)NNP_ACT_PUNT_CPU << 18);
+					r29 = (r29 & ~(0x01ffU << 12)) |
+					      ((uint32_t)q4 << 12) | (1U << 30);
+					r25 = (f_hit && drv_le32(&f_row[4]) != 0U) ?
+					      drv_le32(&f_row[4]) :
+					      (NNP_FAKEIP_PUNT_MAGIC_HI |
+					       (uint32_t)bucket6);
+					return nnp_eval_egress_common_tail(
+						r28, r29, r25, cur_len, false,
+						&out->tail);
+				}
+			}
 		}
 	}
 
